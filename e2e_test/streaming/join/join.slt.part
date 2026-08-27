@@ -144,6 +144,88 @@ drop table t1
 statement ok
 drop table t2
 
+# Semi/anti joins must react only when the first or last matching row changes.
+statement ok
+create table semi_anti_dedup_lhs (id int primary key, k int);
+
+statement ok
+create table semi_anti_dedup_rhs (id int primary key, k int);
+
+statement ok
+create materialized view semi_dedup_mv as
+select id, k from semi_anti_dedup_lhs l
+where exists (select 1 from semi_anti_dedup_rhs r where r.k = l.k);
+
+statement ok
+create materialized view anti_dedup_mv as
+select id, k from semi_anti_dedup_lhs l
+where not exists (select 1 from semi_anti_dedup_rhs r where r.k = l.k);
+
+statement ok
+insert into semi_anti_dedup_lhs values (1, 10), (2, 20);
+
+statement ok
+insert into semi_anti_dedup_rhs values (101, 10), (102, 10);
+
+statement ok
+flush;
+
+query II rowsort
+select * from semi_dedup_mv;
+----
+1 10
+
+query II rowsort
+select * from anti_dedup_mv;
+----
+2 20
+
+# Removing one duplicate must not change either join result.
+statement ok
+delete from semi_anti_dedup_rhs where id = 101;
+
+statement ok
+flush;
+
+query II rowsort
+select * from semi_dedup_mv;
+----
+1 10
+
+query II rowsort
+select * from anti_dedup_mv;
+----
+2 20
+
+# Removing the last duplicate flips both existence predicates.
+statement ok
+delete from semi_anti_dedup_rhs where id = 102;
+
+statement ok
+flush;
+
+query II rowsort
+select * from semi_dedup_mv;
+----
+
+query II rowsort
+select * from anti_dedup_mv;
+----
+1 10
+2 20
+
+statement ok
+drop materialized view semi_dedup_mv;
+
+statement ok
+drop materialized view anti_dedup_mv;
+
+statement ok
+drop table semi_anti_dedup_lhs;
+
+statement ok
+drop table semi_anti_dedup_rhs;
+
 statement ok
 drop table t3
 

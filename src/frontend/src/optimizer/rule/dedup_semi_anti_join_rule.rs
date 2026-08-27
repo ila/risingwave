@@ -15,8 +15,8 @@
 use risingwave_pb::plan_common::JoinType;
 
 use super::prelude::{PlanRef, *};
+use crate::optimizer::plan_node::LogicalJoin;
 use crate::optimizer::plan_node::generic::Agg;
-use crate::optimizer::plan_node::{LogicalJoin, PlanTreeNode};
 
 /// Deduplicate the non-output side of a semi or anti join.
 ///
@@ -38,8 +38,12 @@ impl Rule<Logical> for DedupSemiAntiJoinRule {
         };
 
         let (left, right) = match join_type {
-            JoinType::LeftSemi | JoinType::LeftAnti => (left, dedup(right)),
-            JoinType::RightSemi | JoinType::RightAnti => (dedup(left), right),
+            JoinType::LeftSemi | JoinType::LeftAnti if !right.schema().is_empty() => {
+                (left, dedup(right))
+            }
+            JoinType::RightSemi | JoinType::RightAnti if !left.schema().is_empty() => {
+                (dedup(left), right)
+            }
             _ => return None,
         };
 
