@@ -20,6 +20,7 @@ use pretty_xmlish::{Pretty, XmlNode};
 use risingwave_common::catalog::Schema;
 use risingwave_pb::plan_common::JoinType;
 
+use super::generic::GenericPlanRef;
 use super::utils::{Distill, childless_record};
 use super::{
     ColPrunable, ExprRewritable, Logical, LogicalFilter, LogicalJoin, LogicalPlanNodeType,
@@ -544,13 +545,14 @@ impl LogicalMultiJoin {
 
             let (idx, _) = nodes
                 .iter()
-                .min_by(
-                    |(_, x), (_, y)| match x.relations.len().cmp(&y.relations.len()) {
-                        Ordering::Less => Ordering::Less,
-                        Ordering::Greater => Ordering::Greater,
-                        Ordering::Equal => x.join_tree.height.cmp(&y.join_tree.height),
-                    },
-                )
+                .min_by(|(_, x), (_, y)| {
+                    x.relations
+                        .len()
+                        .cmp(&y.relations.len())
+                        .then_with(|| x.join_tree.height.cmp(&y.join_tree.height))
+                        .then_with(|| compare_estimated_state_bytes(x, y))
+                        .then_with(|| x.id.cmp(&y.id))
+                })
                 .unwrap();
             let n_id = *idx;
 
@@ -572,10 +574,11 @@ impl LogicalMultiJoin {
             relations.sort_by(|a, b| {
                 let a = nodes.get(a).unwrap();
                 let b = nodes.get(b).unwrap();
-                match a.join_tree.height.cmp(&b.join_tree.height) {
-                    Ordering::Equal => a.id.cmp(&b.id),
-                    other => other,
-                }
+                a.join_tree
+                    .height
+                    .cmp(&b.join_tree.height)
+                    .then_with(|| compare_estimated_state_bytes(a, b))
+                    .then_with(|| a.id.cmp(&b.id))
             });
 
             for merge_node_id in &relations {
@@ -594,6 +597,10 @@ impl LogicalMultiJoin {
 
                 let merge_node = nodes.get_mut(merge_node_id).unwrap();
                 merge_node.relations.remove(&n_id);
+                merge_node.estimated_state_bytes = add_estimated_state_bytes(
+                    merge_node.estimated_state_bytes,
+                    n.estimated_state_bytes,
+                );
                 let l_tree = n.join_tree.clone();
                 let r_tree = std::mem::take(&mut merge_node.join_tree);
                 let new_height = usize::max(l_tree.height, r_tree.height) + 1;
@@ -626,6 +633,10 @@ impl LogicalMultiJoin {
                     .fold(optimized_bushy_tree, |chain, n| GraphNode {
                         id: n.id,
                         relations: BTreeSet::default(),
+                        estimated_state_bytes: add_estimated_state_bytes(
+                            chain.estimated_state_bytes,
+                            n.estimated_state_bytes,
+                        ),
                         join_tree: JoinTreeNode {
                             height: chain.join_tree.height.max(n.join_tree.height) + 1,
                             idx: None,
@@ -671,10 +682,33 @@ impl LogicalMultiJoin {
 
     /// get join graph from `self.on`, return the join graph and the new join condition.
     fn get_join_graph(&self) -> Result<(BTreeMap<usize, GraphNode>, Condition)> {
+        let mut estimated_state_bytes = {
+            let catalog = self
+                .base
+                .ctx()
+                .session_ctx()
+                .env()
+                .catalog_reader()
+                .read_guard();
+            self.inputs
+                .iter()
+                .map(|input| {
+                    let scan = input.as_logical_scan()?;
+                    let stats = catalog.table_stats().table_stats.get(&scan.table().id)?;
+                    let bytes = stats.total_key_size.saturating_add(stats.total_value_size);
+                    u64::try_from(bytes).ok().filter(|bytes| *bytes > 0)
+                })
+                .collect_vec()
+        };
+        if estimated_state_bytes.iter().any(Option::is_none) {
+            estimated_state_bytes.fill(None);
+        }
+
         let mut nodes: BTreeMap<_, _> = (0..self.inputs.len())
             .map(|idx| GraphNode {
                 id: idx,
                 relations: BTreeSet::default(),
+                estimated_state_bytes: estimated_state_bytes[idx],
                 join_tree: JoinTreeNode {
                     idx: Some(idx),
                     left: None,
@@ -804,6 +838,27 @@ struct GraphNode {
     id: usize,
     join_tree: JoinTreeNode,
     relations: BTreeSet<usize>,
+    /// Approximate bytes occupied by the base relations in this subtree.
+    ///
+    /// Hummock already maintains these statistics for materialized inputs. Prefer smaller
+    /// leaves when constructing a streaming join tree so a large, potentially fan-out-heavy
+    /// relation is not joined early and then persisted again at every later hash join.
+    estimated_state_bytes: Option<u64>,
+}
+
+fn compare_estimated_state_bytes(left: &GraphNode, right: &GraphNode) -> Ordering {
+    match (left.estimated_state_bytes, right.estimated_state_bytes) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        // A measured relation takes precedence over an unknown relation. If both are unknown,
+        // return `Equal` so the stable node id tie-breaker preserves the previous plan.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn add_estimated_state_bytes(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    Some(left?.saturating_add(right?))
 }
 
 impl ToStream for LogicalMultiJoin {
@@ -889,8 +944,43 @@ mod test {
     use crate::expr::InputRef;
     use crate::optimizer::optimizer_context::OptimizerContext;
     use crate::optimizer::plan_node::LogicalValues;
-    use crate::optimizer::plan_node::generic::GenericPlanRef;
     use crate::optimizer::property::FunctionalDependency;
+
+    fn graph_node(id: usize, estimated_state_bytes: Option<u64>) -> GraphNode {
+        GraphNode {
+            id,
+            join_tree: JoinTreeNode::default(),
+            relations: BTreeSet::default(),
+            estimated_state_bytes,
+        }
+    }
+
+    #[test]
+    fn prefer_smaller_measured_join_input() {
+        let small = graph_node(3, Some(10));
+        let large = graph_node(1, Some(100));
+        let unknown = graph_node(0, None);
+
+        assert_eq!(
+            compare_estimated_state_bytes(&small, &large),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_estimated_state_bytes(&large, &small),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_estimated_state_bytes(&small, &unknown),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_estimated_state_bytes(&unknown, &unknown),
+            Ordering::Equal
+        );
+        assert_eq!(add_estimated_state_bytes(Some(10), Some(20)), Some(30));
+        assert_eq!(add_estimated_state_bytes(Some(10), None), None);
+    }
+
     #[tokio::test]
     async fn fd_derivation_multi_join() {
         // t1: [v0, v1], t2: [v2, v3, v4], t3: [v5, v6]
