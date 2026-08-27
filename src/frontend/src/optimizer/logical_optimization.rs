@@ -514,6 +514,14 @@ static SET_OPERATION_TO_JOIN: LazyLock<OptimizationStage> = LazyLock::new(|| {
     )
 });
 
+static DEDUP_SEMI_ANTI_JOIN: LazyLock<OptimizationStage> = LazyLock::new(|| {
+    OptimizationStage::new(
+        "Deduplicate non-output side of semi/anti joins",
+        vec![DedupSemiAntiJoinRule::create()],
+        ApplyOrder::TopDown,
+    )
+});
+
 static GROUPING_SETS: LazyLock<OptimizationStage> = LazyLock::new(|| {
     OptimizationStage::new(
         "Grouping Sets",
@@ -820,6 +828,11 @@ impl LogicalOptimizer {
         // Do a final column pruning and predicate pushing down to clean up the plan.
         plan = Self::column_pruning(plan, explain_trace, &ctx);
         plan = Self::predicate_pushdown(plan, explain_trace, &ctx);
+
+        // A semi/anti join only observes existence on its non-output side. Do
+        // this after column pruning so the counted state contains only columns
+        // needed by the join predicate.
+        plan = plan.optimize_by_rules(&DEDUP_SEMI_ANTI_JOIN)?;
 
         plan = plan.optimize_by_rules(&CONSTANT_OUTPUT_REMOVE)?;
         plan = plan.optimize_by_rules(&PROJECT_REMOVE)?;

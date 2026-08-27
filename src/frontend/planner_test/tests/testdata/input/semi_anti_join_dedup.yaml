@@ -1,0 +1,21 @@
+- name: streaming semi join deduplicates its non-output side
+  sql: |
+    create table lhs (k int, payload int);
+    create table rhs (k int, payload int);
+    select * from lhs where exists (
+      select 1 from rhs where rhs.k = lhs.k
+    );
+  expected_outputs:
+    - optimized_logical_plan_for_stream
+    - stream_plan
+
+- name: streaming anti join deduplicates its non-output side
+  sql: |
+    create table lhs (k int, payload int);
+    create table rhs (k int, payload int);
+    select * from lhs where not exists (
+      select 1 from rhs where rhs.k = lhs.k
+    );
+  expected_outputs:
+    - optimized_logical_plan_for_stream
+    - stream_plan
